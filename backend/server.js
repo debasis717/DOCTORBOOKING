@@ -24,6 +24,22 @@ const weekDays = [
   'Saturday',
 ]
 
+const unavailabilityReasons = [
+  'Personal Emergency',
+  'Medical Emergency',
+  'On Leave',
+  'Hospital Duty',
+  'Technical Issue',
+  'Other',
+]
+const patientCancellationReasons = [
+  'Scheduling conflict',
+  'Feeling better',
+  'Need a different appointment time',
+  'Unable to attend',
+  'Other',
+]
+
 const starterDoctors = [
   {
     name: 'Dr. Maya Patel',
@@ -144,7 +160,7 @@ app.use(async (request, response, next) => {
 })
 
 // -----------------------------------------------------------------------------
-// Helpers
+// Helpers 
 // -----------------------------------------------------------------------------
 
 function getWeekDay(date) {
@@ -185,6 +201,70 @@ function getTimesForDay(doctor, day) {
   return doctor.availableDays.includes(day) ? doctor.slots : []
 }
 
+function getUnavailablePeriod(doctor, date) {
+  if (doctor.availabilityStatus === 'unavailable') {
+    return doctor.availabilityStatusReason || 'This doctor is not accepting appointments.'
+  }
+
+  const period = doctor.unavailabilityPeriods?.find(
+    (entry) => date >= entry.startDate && date <= entry.endDate,
+  )
+
+  return period
+    ? `This doctor is unavailable: ${period.reason}.`
+    : ''
+}
+
+function getReportDateRange(request) {
+  const { from, to } = request.query
+
+  if (!isValidDateValue(from) || !isValidDateValue(to) || from > to) {
+    return null
+  }
+
+  return {
+    from,
+    to,
+    start: new Date(`${from}T00:00:00.000Z`),
+    end: new Date(`${to}T23:59:59.999Z`),
+  }
+}
+
+function getAppointmentSummary(appointments) {
+  const count = (status) => appointments.filter(
+    (appointment) => appointment.status === status,
+  ).length
+
+  return [
+    { label: 'Total appointments', value: appointments.length },
+    { label: 'Pending appointments', value: count('pending') },
+    { label: 'Confirmed appointments', value: count('confirmed') },
+    { label: 'Completed appointments', value: count('completed') },
+    { label: 'Cancelled appointments', value: count('cancelled') },
+    { label: 'Reschedule requests', value: count('reschedule_requested') },
+    { label: 'Rescheduled appointments', value: count('rescheduled') },
+    {
+      label: 'Rejected reschedule requests',
+      value: appointments.filter(
+        (appointment) => appointment.rescheduleRequest?.status === 'rejected',
+      ).length,
+    },
+  ]
+}
+
+function countByMonth(records, getDate) {
+  const counts = new Map()
+
+  for (const record of records) {
+    const month = getDate(record).slice(0, 7)
+    counts.set(month, (counts.get(month) || 0) + 1)
+  }
+
+  return [...counts.entries()]
+    .sort(([first], [second]) => first.localeCompare(second))
+    .map(([month, count]) => ({ month, count }))
+}
+
 function createToken(user) {
   return jwt.sign(
     { id: user._id, role: user.role, name: user.name },
@@ -204,6 +284,7 @@ async function publicUser(user) {
     name: user.name,
     email: user.email,
     role: user.role,
+    isActive: user.isActive !== false,
     doctor,
   }
 }
@@ -343,6 +424,12 @@ app.post('/api/auth/login', async (request, response, next) => {
       })
     }
 
+    if (user.isActive === false) {
+      return response.status(403).json({
+        message: 'This account has been deactivated. Contact an administrator.',
+      })
+    }
+
     return response.json({
       token: createToken(user),
       user: await publicUser(user),
@@ -368,6 +455,87 @@ app.get('/api/auth/me', requireAuth, async (request, response, next) => {
   }
 })
 
+app.patch('/api/auth/profile', requireAuth, async (request, response, next) => {
+  try {
+    const name = typeof request.body.name === 'string'
+      ? request.body.name.trim()
+      : ''
+    const currentPassword = request.body.currentPassword
+    const newPassword = request.body.newPassword
+    const changingPassword = Boolean(currentPassword || newPassword)
+
+    if (name.length < 2 || name.length > 80) {
+      return response.status(400).json({
+        message: 'Your name must be between 2 and 80 characters.',
+      })
+    }
+
+    if (
+      changingPassword &&
+      (typeof currentPassword !== 'string' ||
+        typeof newPassword !== 'string' ||
+        !currentPassword ||
+        Buffer.byteLength(newPassword, 'utf8') < 8 ||
+        Buffer.byteLength(newPassword, 'utf8') > 72)
+    ) {
+      return response.status(400).json({
+        message: 'Enter your current password and a new password between 8 and 72 bytes.',
+      })
+    }
+
+    const user = await User.findById(request.auth.id).select('+passwordHash')
+    if (!user || user.isActive === false) {
+      return response.status(403).json({
+        message: 'This account is unavailable.',
+      })
+    }
+
+    if (changingPassword && !await bcrypt.compare(currentPassword, user.passwordHash)) {
+      return response.status(400).json({
+        message: 'Your current password is incorrect.',
+      })
+    }
+
+    let doctor = null
+    if (user.role === 'doctor') {
+      doctor = await Doctor.findOne({ user: user._id })
+      if (doctor && doctor.name !== name) {
+        const duplicateName = await Doctor.exists({
+          _id: { $ne: doctor._id },
+          name,
+        })
+        if (duplicateName) {
+          return response.status(409).json({
+            message: 'A doctor profile already uses that name.',
+          })
+        }
+
+        doctor.name = name
+        doctor.initials = name
+          .split(/\s+/)
+          .slice(0, 2)
+          .map((part) => part[0])
+          .join('')
+          .toUpperCase()
+      }
+    }
+
+    user.name = name
+    if (changingPassword) {
+      user.passwordHash = await bcrypt.hash(newPassword, 10)
+    }
+    await user.save()
+    if (doctor?.isModified()) await doctor.save()
+
+    return response.json({
+      token: createToken(user),
+      user: await publicUser(user),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
 // -----------------------------------------------------------------------------
 // Admin routes
 // -----------------------------------------------------------------------------
@@ -380,9 +548,9 @@ app.get(
     try {
       const [users, doctors, appointments] = await Promise.all([
         User.find()
-          .select('name email role createdAt')
+          .select('name email role isActive createdAt')
           .sort({ createdAt: -1 }),
-        Doctor.find().populate('user', 'name email').sort({ name: 1 }),
+        Doctor.find().populate('user', 'name email isActive').sort({ name: 1 }),
         Appointment.find().sort({ date: -1, time: -1 }),
       ])
 
@@ -398,6 +566,197 @@ app.get(
         users,
         doctors,
         appointments,
+      })
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.get(
+  '/api/admin/reports',
+  requireAuth,
+  requireRole('admin'),
+  async (request, response, next) => {
+    try {
+      const range = getReportDateRange(request)
+
+      if (!range) {
+        return response.status(400).json({
+          message: 'Choose a valid report start and end date.',
+        })
+      }
+
+      const [registrations, totalUsers, totalPatients, doctors, appointments] = await Promise.all([
+        User.find({ createdAt: { $gte: range.start, $lte: range.end } })
+          .select('name email role createdAt')
+          .sort({ createdAt: 1 }),
+        User.countDocuments(),
+        User.countDocuments({ role: 'patient' }),
+        Doctor.find().populate('user', 'email').sort({ name: 1 }),
+        Appointment.find({ date: { $gte: range.from, $lte: range.to } })
+          .sort({ date: 1, time: 1 }),
+      ])
+
+      const appointmentSummary = getAppointmentSummary(appointments)
+      const appointmentsByMonth = countByMonth(appointments, (appointment) => appointment.date)
+      const registrationsByMonth = countByMonth(
+        registrations,
+        (user) => new Date(user.createdAt).toISOString().slice(0, 10),
+      )
+      const doctorsByMonth = countByMonth(
+        registrations.filter((user) => user.role === 'doctor'),
+        (user) => new Date(user.createdAt).toISOString().slice(0, 10),
+      )
+      const monthlyCounts = new Map()
+
+      for (const month of appointmentsByMonth) {
+        monthlyCounts.set(month.month, {
+          month: month.month,
+          appointments: month.count,
+          registrations: 0,
+          doctors: 0,
+        })
+      }
+
+      for (const month of registrationsByMonth) {
+        const counts = monthlyCounts.get(month.month) || {
+          month: month.month,
+          appointments: 0,
+          registrations: 0,
+          doctors: 0,
+        }
+        counts.registrations = month.count
+        monthlyCounts.set(month.month, counts)
+      }
+
+      for (const month of doctorsByMonth) {
+        const counts = monthlyCounts.get(month.month) || {
+          month: month.month,
+          appointments: 0,
+          registrations: 0,
+          doctors: 0,
+        }
+        counts.doctors = month.count
+        monthlyCounts.set(month.month, counts)
+      }
+
+      const summary = [
+        { label: 'Total registered users', value: totalUsers },
+        { label: 'Registered patients', value: totalPatients },
+        { label: 'New registrations', value: registrations.length },
+        { label: 'Total doctors', value: doctors.length },
+        {
+          label: 'Available doctors',
+          value: doctors.filter((doctor) => doctor.availabilityStatus !== 'unavailable').length,
+        },
+        {
+          label: 'Unavailable doctors',
+          value: doctors.filter((doctor) => doctor.availabilityStatus === 'unavailable').length,
+        },
+        ...appointmentSummary,
+      ]
+
+      const doctorRows = doctors.map((doctor) => {
+        const doctorAppointments = appointments.filter(
+          (appointment) => String(appointment.doctor) === String(doctor._id),
+        )
+
+        return {
+          doctor: doctor.name,
+          specialty: doctor.specialty,
+          availability: doctor.availabilityStatus || 'available',
+          appointments: doctorAppointments.length,
+          completed: doctorAppointments.filter((appointment) => appointment.status === 'completed').length,
+          cancelled: doctorAppointments.filter((appointment) => appointment.status === 'cancelled').length,
+          rescheduled: doctorAppointments.filter((appointment) => appointment.status === 'rescheduled').length,
+        }
+      })
+
+      return response.json({
+        projectName: 'Doctor Booking System',
+        title: 'System Activity Report',
+        generatedAt: new Date().toISOString(),
+        from: range.from,
+        to: range.to,
+        summary,
+        tables: [
+          {
+            title: 'Registrations',
+            columns: ['Name', 'Email', 'Role', 'Registered'],
+            rows: registrations.map((user) => ({
+              name: user.name,
+              email: user.email,
+              role: user.role,
+              registered: user.createdAt.toISOString().slice(0, 10),
+            })),
+          },
+          {
+            title: 'Doctor appointment statistics',
+            columns: ['Doctor', 'Specialty', 'Availability', 'Appointments', 'Completed', 'Cancelled', 'Rescheduled'],
+            rows: doctorRows,
+          },
+          {
+            title: 'Appointments',
+            columns: ['Patient', 'Doctor', 'Specialty', 'Date', 'Time', 'Status'],
+            rows: appointments.map((appointment) => ({
+              patient: appointment.patientName,
+              doctor: appointment.doctorName,
+              specialty: appointment.specialty,
+              date: appointment.date,
+              time: appointment.time,
+              status: appointment.status,
+            })),
+          },
+          {
+            title: 'Monthly growth',
+            columns: ['Month', 'Appointments', 'Registrations', 'Doctor registrations'],
+            rows: [...monthlyCounts.values()].sort(
+              (first, second) => first.month.localeCompare(second.month),
+            ),
+          },
+        ],
+      })
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.patch(
+  '/api/admin/users/:userId/activation',
+  requireAuth,
+  requireRole('admin'),
+  async (request, response, next) => {
+    try {
+      if (!mongoose.isValidObjectId(request.params.userId)) {
+        return response.status(400).json({
+          message: 'Choose a valid user account.',
+        })
+      }
+
+      const { isActive } = request.body
+      if (typeof isActive !== 'boolean') {
+        return response.status(400).json({
+          message: 'Choose whether the account should be active.',
+        })
+      }
+
+      const user = await User.findById(request.params.userId)
+      if (!user || user.role === 'admin') {
+        return response.status(404).json({
+          message: 'User account not found.',
+        })
+      }
+
+      user.isActive = isActive
+      await user.save()
+      return response.json({
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        isActive: user.isActive,
       })
     } catch (error) {
       next(error)
@@ -485,6 +844,23 @@ app.patch(
         })
       }
 
+      if (appointment.status === 'completed') {
+        return response.status(409).json({
+          message: 'Completed appointments cannot be changed.',
+        })
+      }
+
+      if (action === 'confirm' && appointment.status !== 'pending') {
+        return response.status(409).json({
+          message: 'Only pending appointments can be confirmed.',
+        })
+      }
+
+      if (action === 'cancel' && appointment.rescheduleRequest?.status === 'pending') {
+        appointment.rescheduleRequest.status = 'rejected'
+        appointment.rescheduleRequest.respondedAt = new Date()
+      }
+
       appointment.status =
         action === 'confirm' ? 'confirmed' : 'cancelled'
 
@@ -504,10 +880,16 @@ app.patch(
 app.get('/api/doctors', async (request, response, next) => {
   try {
     const doctors = await Doctor.find()
-      .select('-user')
+      .populate('user', 'isActive')
       .sort({ name: 1 })
 
-    return response.json(doctors)
+    return response.json(doctors
+      .filter((doctor) => !doctor.user || doctor.user.isActive !== false)
+      .map((doctor) => {
+        const publicDoctor = doctor.toObject()
+        delete publicDoctor.user
+        return publicDoctor
+      }))
   } catch (error) {
     next(error)
   }
@@ -599,6 +981,214 @@ app.put(
   },
 )
 
+app.put(
+  '/api/doctors/availability/status',
+  requireAuth,
+  requireRole('doctor'),
+  async (request, response, next) => {
+    try {
+      const { status } = request.body
+      const reason = typeof request.body.reason === 'string'
+        ? request.body.reason.trim()
+        : ''
+
+      if (!['available', 'unavailable'].includes(status)) {
+        return response.status(400).json({
+          message: 'Choose available or unavailable.',
+        })
+      }
+
+      if (
+        status === 'unavailable' &&
+        (!unavailabilityReasons.includes(reason) || reason.length > 500)
+      ) {
+        return response.status(400).json({
+          message: 'Choose a valid reason when pausing bookings.',
+        })
+      }
+
+      const doctor = await Doctor.findOne({ user: request.auth.id })
+
+      if (!doctor) {
+        return response.status(404).json({
+          message: 'Doctor profile not found.',
+        })
+      }
+
+      doctor.availabilityStatus = status
+      doctor.availabilityStatusReason = status === 'unavailable' ? reason : ''
+      await doctor.save()
+
+      return response.json(doctor)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.post(
+  '/api/doctors/unavailability',
+  requireAuth,
+  requireRole('doctor'),
+  async (request, response, next) => {
+    try {
+      const { startDate, endDate, reason } = request.body
+      const explanation = typeof request.body.explanation === 'string'
+        ? request.body.explanation.trim()
+        : ''
+
+      if (
+        !isValidDateValue(startDate) ||
+        !isValidDateValue(endDate) ||
+        startDate < getTodayValue() ||
+        endDate < startDate ||
+        !unavailabilityReasons.includes(reason) ||
+        (request.body.explanation !== undefined && typeof request.body.explanation !== 'string') ||
+        explanation.length > 500
+      ) {
+        return response.status(400).json({
+          message: 'Choose a valid future date range, reason, and explanation of at most 500 characters.',
+        })
+      }
+
+      const doctor = await Doctor.findOne({ user: request.auth.id })
+
+      if (!doctor) {
+        return response.status(404).json({
+          message: 'Doctor profile not found.',
+        })
+      }
+
+      const overlaps = doctor.unavailabilityPeriods.some(
+        (period) => startDate <= period.endDate && endDate >= period.startDate,
+      )
+
+      if (overlaps) {
+        return response.status(409).json({
+          message: 'This date range overlaps an existing unavailability period.',
+        })
+      }
+
+      doctor.unavailabilityPeriods.push({
+        startDate,
+        endDate,
+        reason,
+        explanation,
+      })
+      await doctor.save()
+
+      return response.status(201).json(doctor)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.delete(
+  '/api/doctors/unavailability/:periodId',
+  requireAuth,
+  requireRole('doctor'),
+  async (request, response, next) => {
+    try {
+      if (!mongoose.isValidObjectId(request.params.periodId)) {
+        return response.status(400).json({
+          message: 'Choose a valid unavailability period.',
+        })
+      }
+
+      const doctor = await Doctor.findOne({ user: request.auth.id })
+
+      if (!doctor) {
+        return response.status(404).json({
+          message: 'Doctor profile not found.',
+        })
+      }
+
+      const period = doctor.unavailabilityPeriods.id(request.params.periodId)
+
+      if (!period) {
+        return response.status(404).json({
+          message: 'Unavailability period not found.',
+        })
+      }
+
+      period.deleteOne()
+      await doctor.save()
+
+      return response.json(doctor)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.get(
+  '/api/reports/doctor',
+  requireAuth,
+  requireRole('doctor'),
+  async (request, response, next) => {
+    try {
+      const range = getReportDateRange(request)
+
+      if (!range) {
+        return response.status(400).json({
+          message: 'Choose a valid report start and end date.',
+        })
+      }
+
+      const doctor = await Doctor.findOne({ user: request.auth.id })
+
+      if (!doctor) {
+        return response.status(404).json({
+          message: 'Doctor profile not found.',
+        })
+      }
+
+      const appointments = await Appointment.find({
+        doctor: doctor._id,
+        date: { $gte: range.from, $lte: range.to },
+      }).sort({ date: 1, time: 1 })
+      const uniquePatients = new Set(
+        appointments.map((appointment) => String(appointment.patient)),
+      )
+      const monthly = countByMonth(appointments, (appointment) => appointment.date)
+
+      return response.json({
+        projectName: 'Doctor Booking System',
+        title: 'Doctor Appointment Report',
+        generatedAt: new Date().toISOString(),
+        from: range.from,
+        to: range.to,
+        summary: [
+          ...getAppointmentSummary(appointments),
+          { label: 'Unique patients', value: uniquePatients.size },
+        ],
+        tables: [
+          {
+            title: 'Appointment history',
+            columns: ['Date', 'Time', 'Patient', 'Specialty', 'Status', 'Reschedule request'],
+            rows: appointments.map((appointment) => ({
+              date: appointment.date,
+              time: appointment.time,
+              patient: appointment.patientName,
+              specialty: appointment.specialty,
+              status: appointment.status,
+              rescheduleRequest: appointment.rescheduleRequest?.status || 'none',
+            })),
+          },
+          {
+            title: 'Monthly appointment statistics',
+            columns: ['Month', 'Appointments'],
+            rows: monthly,
+          },
+        ],
+      })
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
 // -----------------------------------------------------------------------------
 // Appointment routes
 // -----------------------------------------------------------------------------
@@ -658,20 +1248,66 @@ app.patch(
         })
       }
 
+      if (appointment.status === 'completed') {
+        return response.status(409).json({
+          message: 'Completed appointments cannot be changed.',
+        })
+      }
+
       const { action, date, time } = request.body
 
       if (action === 'confirm') {
+        if (appointment.status !== 'pending') {
+          return response.status(409).json({
+            message: 'Only pending appointments can be confirmed.',
+          })
+        }
+
         appointment.status = 'confirmed'
+      } else if (action === 'complete') {
+        if (appointment.status !== 'confirmed' || appointment.date > getTodayValue()) {
+          return response.status(409).json({
+            message: 'Only confirmed appointments scheduled for today or earlier can be completed.',
+          })
+        }
+
+        appointment.status = 'completed'
       } else if (action === 'cancel') {
+        if (appointment.rescheduleRequest?.status === 'pending') {
+          appointment.rescheduleRequest.status = 'rejected'
+          appointment.rescheduleRequest.respondedAt = new Date()
+        }
         appointment.status = 'cancelled'
       } else if (action === 'reschedule') {
+        const reason = typeof request.body.reason === 'string'
+          ? request.body.reason.trim()
+          : ''
+
+        if (!['pending', 'confirmed', 'rescheduled'].includes(appointment.status)) {
+          return response.status(409).json({
+            message: 'This appointment cannot be rescheduled right now.',
+          })
+        }
+
         if (
           !isValidDateValue(date) ||
           date < getTodayValue() ||
-          !time
+          typeof time !== 'string' ||
+          !time.trim() ||
+          (date === appointment.date && time.trim() === appointment.time) ||
+          !reason ||
+          reason.length > 500
         ) {
           return response.status(400).json({
-            message: 'Choose a valid future date and time.',
+            message: 'Choose a future time different from the current appointment and provide a reason of at most 500 characters.',
+          })
+        }
+
+        const unavailableReason = getUnavailablePeriod(doctor, date)
+
+        if (unavailableReason) {
+          return response.status(409).json({
+            message: unavailableReason,
           })
         }
 
@@ -703,14 +1339,216 @@ app.patch(
           })
         }
 
-        appointment.date = date
-        appointment.time = time
+        appointment.rescheduleRequest = {
+          proposedDate: date,
+          proposedTime: time.trim(),
+          reason,
+          previousStatus: appointment.status,
+          status: 'pending',
+        }
+        appointment.status = 'reschedule_requested'
+        appointment.history.push({
+          action: 'reschedule_requested',
+          actor: request.auth.id,
+          reason,
+          date: appointment.date,
+          time: appointment.time,
+          proposedDate: date,
+          proposedTime: time.trim(),
+        })
       } else {
         return response.status(400).json({
-          message: 'Choose confirm, cancel, or reschedule.',
+          message: 'Choose confirm, complete, cancel, or reschedule.',
         })
       }
 
+      await appointment.save()
+
+      return response.json(appointment)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.patch(
+  '/api/appointments/:appointmentId/reschedule-response',
+  requireAuth,
+  requireRole('patient'),
+  async (request, response, next) => {
+    try {
+      if (!mongoose.isValidObjectId(request.params.appointmentId)) {
+        return response.status(400).json({
+          message: 'Choose a valid appointment.',
+        })
+      }
+
+      const appointment = await Appointment.findOne({
+        _id: request.params.appointmentId,
+        patient: request.auth.id,
+      })
+
+      if (!appointment) {
+        return response.status(404).json({
+          message: 'Appointment not found.',
+        })
+      }
+
+      const proposal = appointment.rescheduleRequest
+
+      if (
+        appointment.status !== 'reschedule_requested' ||
+        proposal?.status !== 'pending'
+      ) {
+        return response.status(409).json({
+          message: 'There is no pending reschedule request for this appointment.',
+        })
+      }
+
+      const { action } = request.body
+
+      if (!['accept', 'reject'].includes(action)) {
+        return response.status(400).json({
+          message: 'Choose accept or reject.',
+        })
+      }
+
+      if (action === 'accept') {
+        const originalDate = appointment.date
+        const originalTime = appointment.time
+        const doctor = await Doctor.findById(appointment.doctor)
+
+        if (!doctor) {
+          return response.status(404).json({
+            message: 'The doctor profile for this appointment no longer exists.',
+          })
+        }
+
+        const unavailableReason = getUnavailablePeriod(doctor, proposal.proposedDate)
+
+        if (
+          !isValidDateValue(proposal.proposedDate) ||
+          proposal.proposedDate < getTodayValue() ||
+          unavailableReason ||
+          !getTimesForDay(doctor, getWeekDay(proposal.proposedDate))
+            .includes(proposal.proposedTime)
+        ) {
+          return response.status(409).json({
+            message: unavailableReason || 'The proposed time is no longer available. Ask the doctor for another time.',
+          })
+        }
+
+        const conflict = await Appointment.exists({
+          _id: { $ne: appointment._id },
+          doctor: doctor._id,
+          date: proposal.proposedDate,
+          time: proposal.proposedTime,
+          status: { $ne: 'cancelled' },
+        })
+
+        if (conflict) {
+          return response.status(409).json({
+            message: 'The proposed time has already been booked. Ask the doctor for another time.',
+          })
+        }
+
+        appointment.date = proposal.proposedDate
+        appointment.time = proposal.proposedTime
+        appointment.status = 'rescheduled'
+        proposal.status = 'accepted'
+        appointment.history.push({
+          action: 'reschedule_accepted',
+          actor: request.auth.id,
+          date: originalDate,
+          time: originalTime,
+          proposedDate: proposal.proposedDate,
+          proposedTime: proposal.proposedTime,
+        })
+      } else {
+        appointment.status = proposal.previousStatus
+        proposal.status = 'rejected'
+        appointment.history.push({
+          action: 'reschedule_rejected',
+          actor: request.auth.id,
+          date: appointment.date,
+          time: appointment.time,
+          proposedDate: proposal.proposedDate,
+          proposedTime: proposal.proposedTime,
+        })
+      }
+
+      proposal.respondedAt = new Date()
+      await appointment.save()
+
+      return response.json(appointment)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.patch(
+  '/api/appointments/:appointmentId/patient-cancel',
+  requireAuth,
+  requireRole('patient'),
+  async (request, response, next) => {
+    try {
+      if (!mongoose.isValidObjectId(request.params.appointmentId)) {
+        return response.status(400).json({
+          message: 'Choose a valid appointment.',
+        })
+      }
+
+      const appointment = await Appointment.findOne({
+        _id: request.params.appointmentId,
+        patient: request.auth.id,
+      })
+
+      if (!appointment) {
+        return response.status(404).json({
+          message: 'Appointment not found.',
+        })
+      }
+
+      if (
+        !['pending', 'confirmed', 'rescheduled', 'reschedule_requested']
+          .includes(appointment.status) ||
+        appointment.date < getTodayValue()
+      ) {
+        return response.status(409).json({
+          message: 'This appointment can no longer be cancelled.',
+        })
+      }
+
+      const reason = typeof request.body.reason === 'string'
+        ? request.body.reason.trim()
+        : ''
+      const details = typeof request.body.details === 'string'
+        ? request.body.details.trim()
+        : ''
+
+      if (
+        !patientCancellationReasons.includes(reason) ||
+        details.length > 450
+      ) {
+        return response.status(400).json({
+          message: 'Choose a cancellation reason and keep additional details under 450 characters.',
+        })
+      }
+
+      if (appointment.rescheduleRequest?.status === 'pending') {
+        appointment.rescheduleRequest.status = 'rejected'
+        appointment.rescheduleRequest.respondedAt = new Date()
+      }
+
+      appointment.status = 'cancelled'
+      appointment.history.push({
+        action: 'patient_cancelled',
+        actor: request.auth.id,
+        reason: details ? `${reason}: ${details}` : reason,
+        date: appointment.date,
+        time: appointment.time,
+      })
       await appointment.save()
 
       return response.json(appointment)
@@ -742,9 +1580,26 @@ app.post(
         })
       }
 
+      if (doctor.user) {
+        const doctorAccount = await User.findById(doctor.user).select('isActive')
+        if (!doctorAccount || doctorAccount.isActive === false) {
+          return response.status(404).json({
+            message: 'Doctor not found.',
+          })
+        }
+      }
+
       if (!isValidDateValue(date) || date < getTodayValue()) {
         return response.status(400).json({
           message: 'Choose a valid future appointment date.',
+        })
+      }
+
+      const unavailableReason = getUnavailablePeriod(doctor, date)
+
+      if (unavailableReason) {
+        return response.status(409).json({
+          message: unavailableReason,
         })
       }
 
